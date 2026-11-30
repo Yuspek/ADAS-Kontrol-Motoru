@@ -32,6 +32,8 @@ public:
     // Sürücü Girdileri
     void setGasPressed(bool pressed);
     void setBrakePressed(bool pressed);
+    void setSteerLeft(bool active);
+    void setSteerRight(bool active);
     void setLeftSignal(bool active);
     void setRightSignal(bool active);
 
@@ -39,22 +41,29 @@ public:
     void setAccEnabled(bool enabled);
     void setAccSetSpeed(double speed);
 
-    // Manuel Test Tetikleyicileri
+    // Manuel Test ve Senaryo Tetikleyicileri
     void spawnObstacle(const std::string& type, double distance = 40.0);
     void setSpeedLimit(int limit);
+    void setLaneCount(int count);
+    void triggerCutIn(const std::string& direction = "Rastgele");
     void resetState();
 
 private:
     TelemetryData m_data;
     std::mutex m_mutex;
 
-    // Aktüatör talepleri (ACC otonom hızlanma/frenleme için)
+    // Aktüatör talepleri (ACC otonom hızlanma/frenleme ve AEB için)
+    bool m_aebBrakeActive = false;
     double m_accThrottleDemand = 0.0;
     double m_accBrakeDemand = 0.0;
 
-    // Rastgele olay üretimi ve zamanlayıcı değişkenleri
+    // Rastgele olay üretimi, çoklu şerit ve Cut-in zamanlayıcıları
     std::mt19937 m_rng;
-    double m_leadCarSpeed = 35.0;
+    double m_leadCarSpeed = 45.0;
+    int m_leadTargetLane = 0;
+    double m_cutInBannerTimer = 0.0;
+    double m_autoCutInTimer = 0.0;
+    double m_nextCutInInterval = 16.0;
     double m_obstacleTimer = 0.0;
     double m_nextObstacleInterval = 10.0;
     double m_speedLimitTimer = 0.0;

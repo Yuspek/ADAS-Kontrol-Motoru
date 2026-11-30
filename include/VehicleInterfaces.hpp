@@ -17,18 +17,32 @@
 // Sensörlerden veya simülasyondan okunan standart telemetri veri paketi
 struct TelemetryData {
     double speed_kmh = 0.0;             // Aracın anlık hızı (km/s)
-    double lead_car_speed_kmh = 35.0;   // Öndeki aracın hızı (km/s)
+    double lead_car_speed_kmh = 45.0;   // Öndeki aracın hızı (km/s)
     int speed_limit = 70;               // Okunan hız sınırı tabelası (50, 70, 90 km/s)
-    double radar_distance = 50.0;       // Öndeki araca/engele olan radar mesafesi (m)
+    double radar_distance = 55.0;       // Öndeki araca olan boyuna mesafe (m)
+
+    // Çoklu Şerit (3 veya 5 tekli şerit) ve Yanal Konum Verileri
+    int lane_count = 3;                 // Toplam şerit sayısı (3 veya 5 tekli şerit)
+    int ego_lane = 0;                   // Ego aracın bulunduğu şerit indeksi (0: Merkez, -Sol, +Sağ)
+    double lane_offset = 0.0;           // Bulunduğu şerit merkezinden sapma miktarı (m, -Sol / +Sağ)
+    double ego_lateral_pos = 0.0;       // Yol merkezine göre sürekli şerit birimi konumu (0.0 = Orta Şerit)
+    bool signaled_lane_change_active = false; // Sinyalli şerit geçişi tamamlanıp merkeze oturana kadar true
+
+    // Öndeki Araç ve Yan Şeritten Öne Kırma (Cut-in) Senaryo Verileri
+    double lead_lateral_pos = 0.0;      // Öndeki aracın şerit birimi cinsinden yanal konumu
+    bool lead_in_ego_lane = true;       // Öndeki araç bizim şeridimizde (veya şeride giriyor) mu?
+    bool cut_in_active = false;         // Yan şeritten önümüze araç çıkma (Cut-in) manevrası aktif mi?
+    std::string cut_in_direction = "Yok"; // "Yok", "Sol", "Sag" (hangi yan şeritten çıktığı)
 
     std::string obstacle_type = "Yok";  // "Yok", "Cukur", "Tumsek"
     double obstacle_distance = 100.0;   // Engelin mesafesi (m)
-    double lane_offset = 0.0;           // Şerit merkezinden sapma miktarı (m, -Sol / +Sağ)
 
     bool is_gas_pressed = false;        // Gaz pedalı / W tuşu durumu
     bool is_brake_pressed = false;      // Fren pedalı / Space tuşu durumu
-    bool left_signal = false;           // Sol sinyal durumu
-    bool right_signal = false;          // Sağ sinyal durumu
+    bool steer_left = false;            // A / Sol ok tuşu ile sola yönlendirme
+    bool steer_right = false;           // D / Sağ ok tuşu ile sağa yönlendirme
+    bool left_signal = false;           // Q tuşu: Sol sinyal durumu (yön değiştirmez)
+    bool right_signal = false;          // E tuşu: Sağ sinyal durumu (yön değiştirmez)
 
     // ACC (Adaptif Hız Sabitleyici) Girdileri
     bool acc_enabled = false;           // ACC devrede mi (kullanıcı/dashboard açtı mı?)

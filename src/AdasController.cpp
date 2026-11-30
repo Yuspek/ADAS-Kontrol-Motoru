@@ -14,328 +14,438 @@
 AdasController::AdasController(IVehiclePlatform &platform)
     : m_platform(platform) {}
 
-void AdasController::processLogic(double /*dt_seconds*/) {
-  // 1. Sensör soyutlama katmanından telemetri verisini oku
-  TelemetryData telemetry = m_platform.getData();
+void AdasController::processLogic(double dt_seconds) {
+    if (dt_seconds > 0.001) {
+        m_lastDt = dt_seconds;
+    }
 
-  // 2. Saf karar motorunu çalıştır ve eyleyici (aktüatör) komutunu üret
-  ActuatorCommand command = evaluate(telemetry);
+    // 1. Sensör soyutlama katmanından telemetri verisini oku
+    TelemetryData telemetry = m_platform.getData();
 
-  // 3. Üretilen aktüatör komutunu donanım/simülasyon katmanına ilet
-  m_platform.applyActuatorCommand(command);
+    // 2. Saf karar motorunu çalıştır ve eyleyici (aktüatör) komutunu üret
+    ActuatorCommand command = evaluate(telemetry);
+
+    // 3. Üretilen aktüatör komutunu donanım/simülasyon katmanına ilet
+    m_platform.applyActuatorCommand(command);
 }
 
 ActuatorCommand AdasController::evaluate(const TelemetryData &telemetry) {
-  AdasDecisionState nextState;
-  ActuatorCommand cmd;
+    AdasDecisionState nextState;
+    ActuatorCommand cmd;
 
-  // Alt karar algoritmalarını çalıştır
-  processAEB(telemetry, nextState, cmd);
-  processACC(telemetry, nextState, cmd);
-  processSuspension(telemetry, nextState, cmd);
-  processTSR(telemetry, nextState);
-  processLDW(telemetry, nextState);
+    // Alt karar algoritmalarını sırasıyla çalıştır
+    processFollowingAndCutIn(telemetry, nextState);
+    processAEB(telemetry, nextState, cmd);
+    processACC(telemetry, nextState, cmd);
+    processSuspension(telemetry, nextState, cmd);
+    processTSR(telemetry, nextState);
+    processLDW(telemetry, nextState);
 
-  AdasDecisionState prevState;
-  {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    prevState = m_state;
-    m_state = nextState;
-    m_lastCommand = cmd;
-  }
+    AdasDecisionState prevState;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        prevState = m_state;
+        m_state = nextState;
+        m_lastCommand = cmd;
+    }
 
-  // Yalnızca durum değişimlerinde log üret (20 Hz log taşmasını önler)
-  logStateTransitions(prevState, nextState, telemetry);
+    // Yalnızca durum değişimlerinde log üret (20 Hz log taşmasını önler)
+    logStateTransitions(prevState, nextState, telemetry);
 
-  return cmd;
+    return cmd;
+}
+
+void AdasController::processFollowingAndCutIn(const TelemetryData &telemetry,
+                                              AdasDecisionState &nextState) {
+    // 1. Öndeki aracın hızını radar mesafe değişiminden (Range-Rate + Doppler) hesapla
+    double estimatedLeadSpeed = telemetry.lead_car_speed_kmh;
+    if (m_prevRadarDistance > 0.0 && m_lastDt > 0.001) {
+        double deltaDist = telemetry.radar_distance - m_prevRadarDistance;
+        // Hedef sıçraması (yeni araç / cut-in) yoksa mesafe türevinden hızı hesapla
+        if (std::abs(deltaDist) < 2.5) {
+            double relVel_ms = deltaDist / m_lastDt; // + ise uzaklaşıyor, - ise yaklaşıyor
+            double egoVel_ms = telemetry.speed_kmh / 3.6;
+            double rawLead_kmh = std::max(0.0, (egoVel_ms + relVel_ms) * 3.6);
+            // Sensör füzyonu ile gürültüsüz hız değeri
+            estimatedLeadSpeed = 0.65 * rawLead_kmh + 0.35 * telemetry.lead_car_speed_kmh;
+        }
+    }
+    m_prevRadarDistance = telemetry.radar_distance;
+    nextState.calculated_lead_speed_kmh = estimatedLeadSpeed;
+
+    // 2. Yan şeritten önümüze araç çıkma (Cut-in) algılaması
+    double lateralGap = std::abs(telemetry.lead_lateral_pos - telemetry.ego_lateral_pos);
+    bool enteringOurPath = telemetry.lead_in_ego_lane || (telemetry.cut_in_active && lateralGap <= 1.15);
+    bool targetAhead = enteringOurPath && telemetry.radar_distance > 0.0 && telemetry.radar_distance < 92.0;
+
+    nextState.lead_target_locked = targetAhead;
+    nextState.cut_in_warning = telemetry.cut_in_active && telemetry.radar_distance < 65.0;
+    nextState.cut_in_direction = telemetry.cut_in_direction;
+
+    if (!targetAhead) {
+        nextState.following_time_seconds = 99.9;
+        nextState.ttc_seconds = 999.0;
+        nextState.following_status_level = "Acik";
+        return;
+    }
+
+    // 3. Kendi aracımız ile öndeki araç arasındaki takip mesafesi süresini (saniye) hesapla
+    double ego_ms = telemetry.speed_kmh / 3.6;
+    double lead_ms = estimatedLeadSpeed / 3.6;
+    double closing_ms = ego_ms - lead_ms;
+
+    if (ego_ms > 0.5) {
+        nextState.following_time_seconds = telemetry.radar_distance / ego_ms;
+    } else {
+        // Araç durma hızındayken fiziksel tampon yakınlığına göre eşdeğer süre gösterimi
+        if (telemetry.radar_distance <= 8.0) {
+            nextState.following_time_seconds = 0.4;
+        } else if (telemetry.radar_distance <= 16.0) {
+            nextState.following_time_seconds = 1.3;
+        } else {
+            nextState.following_time_seconds = 3.5;
+        }
+    }
+
+    // Çarpışmaya kalan bağıl süre (TTC)
+    if (closing_ms > 0.35) {
+        nextState.ttc_seconds = telemetry.radar_distance / closing_ms;
+    } else {
+        nextState.ttc_seconds = 999.0;
+    }
+
+    // 4. Takip Mesafesi Renk Seviyesi Sınıflandırması:
+    // - KIRMIZI ("Kritik"): Öndeki araçla neredeyse temas / kritik çarpışma sınırı (<= 0.95 sn veya <= 11.5 m)
+    // - SARI ("Yaklasma"): Güvenli takip mesafesi (< 1.85 sn) aşıldığında veya yaklaşmaya başladığında
+    // - YEŞİL ("Guvenli"): Takip mesafesi aşılmadığında (>= 1.85 sn)
+    if (telemetry.radar_distance <= 11.5 || nextState.following_time_seconds <= 0.95) {
+        nextState.following_status_level = "Kritik";
+    } else if (nextState.following_time_seconds < 1.85 ||
+               (nextState.following_time_seconds < 2.25 && closing_ms > 1.8)) {
+        nextState.following_status_level = "Yaklasma";
+    } else {
+        nextState.following_status_level = "Guvenli";
+    }
 }
 
 void AdasController::processAEB(const TelemetryData &telemetry,
                                 AdasDecisionState &nextState,
                                 ActuatorCommand &cmd) {
-  // Kritik mesafe (15.0 m) veya Çarpışma Süresi (TTC <= 1.5 sn) kontrolü
-  const double AEB_CRITICAL_DISTANCE_M = 15.0;
-  const double AEB_CRITICAL_TTC_S = 1.5;
+    const double AEB_CRITICAL_DISTANCE_M = 9.5;
+    const double AEB_CRITICAL_HEADWAY_S = 0.65;
+    const double AEB_CRITICAL_TTC_S = 1.25;
 
-  double v_ms = telemetry.speed_kmh / 3.6;
-  double ttc = 999.0;
-  if (v_ms > 0.5) {
-    ttc = telemetry.radar_distance / v_ms;
-  }
-  nextState.ttc_seconds = ttc;
+    double v_ms = telemetry.speed_kmh / 3.6;
+    bool inCollisionCorridor = telemetry.lead_in_ego_lane ||
+                               (telemetry.cut_in_active && std::abs(telemetry.lead_lateral_pos - telemetry.ego_lateral_pos) < 0.78);
 
-  bool dangerDetected =
-      (v_ms > 0.5) && (telemetry.radar_distance <= AEB_CRITICAL_DISTANCE_M ||
-                       ttc <= AEB_CRITICAL_TTC_S);
-
-  if (dangerDetected) {
-    nextState.aeb_active = true;
-    cmd.aeb_brake_active = true;
-    cmd.target_brake_pressure = 1.0; // %100 tam acil fren basıncı
-
-    if (telemetry.is_gas_pressed) {
-      nextState.driver_override = true;
-      cmd.throttle_override = true;
-    } else {
-      nextState.driver_override = false;
-      cmd.throttle_override = false;
+    bool prevAeb = false;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        prevAeb = m_state.aeb_active;
     }
-  } else {
-    nextState.aeb_active = false;
-    nextState.driver_override = false;
-    cmd.aeb_brake_active = false;
-    cmd.target_brake_pressure = 0.0;
-    cmd.throttle_override = false;
-  }
+
+    bool triggerCondition = (telemetry.radar_distance <= AEB_CRITICAL_DISTANCE_M ||
+                             nextState.following_time_seconds <= AEB_CRITICAL_HEADWAY_S ||
+                             nextState.ttc_seconds <= AEB_CRITICAL_TTC_S);
+
+    // Histerezis: AEB bir kez devreye girdiğinde öndeki araçla hız dengelenene veya güvenli tampona çıkana kadar bırakmaz
+    bool holdCondition = prevAeb &&
+                         (telemetry.speed_kmh > nextState.calculated_lead_speed_kmh + 1.0 ||
+                          telemetry.radar_distance <= 11.0 ||
+                          nextState.following_time_seconds <= 0.90);
+
+    bool dangerDetected = inCollisionCorridor && (v_ms > 0.5) && (telemetry.radar_distance > 0.0) &&
+                          (triggerCondition || holdCondition);
+
+    if (dangerDetected) {
+        nextState.aeb_active = true;
+        nextState.following_status_level = "Kritik";
+        cmd.aeb_brake_active = true;
+        cmd.target_brake_pressure = 1.0;
+
+        if (telemetry.is_gas_pressed) {
+            nextState.driver_override = true;
+            cmd.throttle_override = true;
+        } else {
+            nextState.driver_override = false;
+            cmd.throttle_override = false;
+        }
+    } else {
+        nextState.aeb_active = false;
+        nextState.driver_override = false;
+        cmd.aeb_brake_active = false;
+        cmd.target_brake_pressure = 0.0;
+        cmd.throttle_override = false;
+    }
 }
 
 void AdasController::processACC(const TelemetryData &telemetry,
                                 AdasDecisionState &nextState,
                                 ActuatorCommand &cmd) {
-  if (!telemetry.acc_enabled) {
-    nextState.acc_active = false;
-    nextState.acc_mode = "Kapali";
-    nextState.acc_target_speed = telemetry.acc_set_speed;
-    nextState.acc_safe_distance = 35.0;
-    nextState.acc_throttle_demand = 0.0;
-    nextState.acc_brake_demand = 0.0;
-    cmd.acc_throttle_demand = 0.0;
-    cmd.acc_brake_demand = 0.0;
-    return;
-  }
-
-  // 1. Güvenlik Önceliği: Eğer AEB aktifse ACC anında beklemeye geçer
-  if (nextState.aeb_active) {
-    nextState.acc_active = false;
-    nextState.acc_mode = "AEB Mudahale";
-    nextState.acc_target_speed = telemetry.acc_set_speed;
-    cmd.acc_throttle_demand = 0.0;
-    cmd.acc_brake_demand = 0.0;
-    return;
-  }
-
-  // 2. Sürücü Fren Müdahalesi: Sürücü frene dokunduğu an ACC emniyet için
-  // devreden çıkar
-  if (telemetry.is_brake_pressed) {
-    nextState.acc_active = false;
-    nextState.acc_mode = "Surucu Freni (Devre Disi)";
-    nextState.acc_target_speed = telemetry.acc_set_speed;
-    cmd.acc_throttle_demand = 0.0;
-    cmd.acc_brake_demand = 0.0;
-    return;
-  }
-
-  // 3. Sürücü Gaz Müdahalesi: Sürücü gaza basarken ACC devrede kalır ama aracı
-  // hızlandırmayı sürücüye bırakır
-  if (telemetry.is_gas_pressed) {
-    nextState.acc_active = true;
-    nextState.acc_mode = "Surucu Hizlaniyor";
-    nextState.acc_target_speed = telemetry.acc_set_speed;
-    cmd.acc_throttle_demand = 0.0;
-    cmd.acc_brake_demand = 0.0;
-    return;
-  }
-
-  nextState.acc_active = true;
-  nextState.acc_target_speed = telemetry.acc_set_speed;
-
-  // Dinamik Güvenli Takip Mesafesi (Time Headway kuralı: d_safe = d0 + v *
-  // t_gap)
-  double v_ms = telemetry.speed_kmh / 3.6;
-  const double timeGapSeconds = 1.4;     // 1.4 saniyelik güvenli zaman aralığı
-  const double standStillMarginM = 10.0; // Durma anı tampon payı
-  double safeDistance = standStillMarginM + (v_ms * timeGapSeconds);
-  nextState.acc_safe_distance = safeDistance;
-
-  // Öndeki lider aracın radar menzilinde olup olmadığı (< 80 m)
-  bool leadCarInRadar = (telemetry.radar_distance < 80.0);
-
-  if (leadCarInRadar && telemetry.radar_distance <= (safeDistance + 5.0)) {
-    // ÖNDEKİ ARACI TAKİP MODU (Distance Tracking)
-    nextState.acc_mode = "Mesafe Takibi";
-    double distanceDelta = telemetry.radar_distance - safeDistance;
-    double relativeSpeed = telemetry.speed_kmh - telemetry.lead_car_speed_kmh;
-
-    if (distanceDelta < -2.0 || relativeSpeed > 4.0) {
-      // Öndeki araca çok yaklaşıldıysa yumuşak frenleme
-      double brakeFactor =
-          std::min(0.65, (std::abs(distanceDelta) / safeDistance) +
-                             (relativeSpeed > 0 ? relativeSpeed / 40.0 : 0.0));
-      cmd.acc_throttle_demand = 0.0;
-      cmd.acc_brake_demand = std::max(0.15, brakeFactor);
-    } else if (std::abs(distanceDelta) <= 2.0) {
-      // Hızı öndeki lider aracın hızına sabitle
-      if (telemetry.speed_kmh < telemetry.lead_car_speed_kmh - 1.5) {
-        cmd.acc_throttle_demand = 0.25;
-        cmd.acc_brake_demand = 0.0;
-      } else if (telemetry.speed_kmh > telemetry.lead_car_speed_kmh + 1.5) {
+    if (!telemetry.acc_enabled) {
+        nextState.acc_active = false;
+        nextState.acc_mode = "Kapali";
+        nextState.acc_target_speed = telemetry.acc_set_speed;
+        nextState.acc_safe_distance = 35.0;
+        nextState.acc_throttle_demand = 0.0;
+        nextState.acc_brake_demand = 0.0;
         cmd.acc_throttle_demand = 0.0;
-        cmd.acc_brake_demand = 0.15;
-      } else {
-        cmd.acc_throttle_demand = 0.08; // Sabit hız koruma
         cmd.acc_brake_demand = 0.0;
-      }
-    } else {
-      // Güvenli mesafeye yumuşakça yaklaş
-      cmd.acc_throttle_demand = 0.25;
-      cmd.acc_brake_demand = 0.0;
+        return;
     }
-  } else {
-    // YOL AÇIK: HIZ SABİTLEME MODU (Cruise Control)
-    nextState.acc_mode = "Hiz Sabitleme";
-    double speedDiff = nextState.acc_target_speed - telemetry.speed_kmh;
 
-    if (speedDiff > 2.0) {
-      // Hedef hıza çıkmak için ivmelen
-      double throttleFactor = std::min(0.85, 0.20 + (speedDiff / 35.0));
-      cmd.acc_throttle_demand = throttleFactor;
-      cmd.acc_brake_demand = 0.0;
-    } else if (speedDiff < -3.0) {
-      // Hedef hız aşıldıysa kontrollü fren
-      double brakeFactor = std::min(0.35, std::abs(speedDiff) / 25.0);
-      cmd.acc_throttle_demand = 0.0;
-      cmd.acc_brake_demand = brakeFactor;
-    } else {
-      // Hedef hızda seyir (yol sürtünmesini dengeleyecek kadar hafif gaz)
-      cmd.acc_throttle_demand = 0.12;
-      cmd.acc_brake_demand = 0.0;
+    if (nextState.aeb_active) {
+        nextState.acc_active = false;
+        nextState.acc_mode = "AEB Mudahale";
+        nextState.acc_target_speed = telemetry.acc_set_speed;
+        cmd.acc_throttle_demand = 0.0;
+        cmd.acc_brake_demand = 0.0;
+        return;
     }
-  }
 
-  nextState.acc_throttle_demand = cmd.acc_throttle_demand;
-  nextState.acc_brake_demand = cmd.acc_brake_demand;
+    if (telemetry.is_brake_pressed) {
+        nextState.acc_active = false;
+        nextState.acc_mode = "Surucu Freni (Devre Disi)";
+        nextState.acc_target_speed = telemetry.acc_set_speed;
+        cmd.acc_throttle_demand = 0.0;
+        cmd.acc_brake_demand = 0.0;
+        return;
+    }
+
+    if (telemetry.is_gas_pressed) {
+        nextState.acc_active = true;
+        nextState.acc_mode = "Surucu Hizlaniyor";
+        nextState.acc_target_speed = telemetry.acc_set_speed;
+        cmd.acc_throttle_demand = 0.0;
+        cmd.acc_brake_demand = 0.0;
+        return;
+    }
+
+    nextState.acc_active = true;
+    nextState.acc_target_speed = telemetry.acc_set_speed;
+
+    // Güvenli 1.9 sn takip mesafesi hedefi (Yeşil bölgede tutacak şekilde)
+    double v_ms = telemetry.speed_kmh / 3.6;
+    const double timeGapSeconds = 1.9;
+    const double standStillMarginM = 8.0;
+    double safeDistance = standStillMarginM + (v_ms * timeGapSeconds);
+    nextState.acc_safe_distance = safeDistance;
+
+    bool leadCarInRadar = nextState.lead_target_locked && (telemetry.radar_distance < 85.0);
+
+    if (leadCarInRadar && telemetry.radar_distance <= (safeDistance + 6.0)) {
+        nextState.acc_mode = "Mesafe Takibi";
+        double distanceDelta = telemetry.radar_distance - safeDistance;
+        double relativeSpeed = telemetry.speed_kmh - nextState.calculated_lead_speed_kmh;
+
+        if (distanceDelta < -2.0 || relativeSpeed > 3.5) {
+            double brakeFactor = std::min(0.75,
+                (std::abs(distanceDelta) / std::max(12.0, safeDistance)) +
+                (relativeSpeed > 0 ? relativeSpeed / 35.0 : 0.0));
+            cmd.acc_throttle_demand = 0.0;
+            cmd.acc_brake_demand = std::max(0.18, brakeFactor);
+        } else if (std::abs(distanceDelta) <= 2.0) {
+            if (telemetry.speed_kmh < nextState.calculated_lead_speed_kmh - 1.5) {
+                cmd.acc_throttle_demand = 0.25;
+                cmd.acc_brake_demand = 0.0;
+            } else if (telemetry.speed_kmh > nextState.calculated_lead_speed_kmh + 1.5) {
+                cmd.acc_throttle_demand = 0.0;
+                cmd.acc_brake_demand = 0.16;
+            } else {
+                cmd.acc_throttle_demand = 0.10;
+                cmd.acc_brake_demand = 0.0;
+            }
+        } else {
+            // Ön araç bizden yavaşsa hedef hızımızı aşmadan yumuşak yaklaş
+            if (telemetry.speed_kmh < nextState.acc_target_speed) {
+                cmd.acc_throttle_demand = 0.22;
+            } else {
+                cmd.acc_throttle_demand = 0.0;
+            }
+            cmd.acc_brake_demand = 0.0;
+        }
+    } else {
+        nextState.acc_mode = "Hiz Sabitleme";
+        double speedDiff = nextState.acc_target_speed - telemetry.speed_kmh;
+
+        if (speedDiff > 2.0) {
+            double throttleFactor = std::min(0.85, 0.20 + (speedDiff / 35.0));
+            cmd.acc_throttle_demand = throttleFactor;
+            cmd.acc_brake_demand = 0.0;
+        } else if (speedDiff < -3.0) {
+            double brakeFactor = std::min(0.35, std::abs(speedDiff) / 25.0);
+            cmd.acc_throttle_demand = 0.0;
+            cmd.acc_brake_demand = brakeFactor;
+        } else {
+            cmd.acc_throttle_demand = 0.12;
+            cmd.acc_brake_demand = 0.0;
+        }
+    }
+
+    nextState.acc_throttle_demand = cmd.acc_throttle_demand;
+    nextState.acc_brake_demand = cmd.acc_brake_demand;
 }
 
 void AdasController::processSuspension(const TelemetryData &telemetry,
                                        AdasDecisionState &nextState,
                                        ActuatorCommand &cmd) {
-  // Engele varış süresi: t = obstacle_distance / v_ms
-  // t < 1.5s ise; "Cukur" -> %20 Yumuşak, "Tumsek" -> %80 Sert
-  double v_ms = telemetry.speed_kmh / 3.6;
-  double t = 999.0;
-  if (v_ms > 0.5 && telemetry.obstacle_type != "Yok") {
-    t = telemetry.obstacle_distance / v_ms;
-  }
-
-  if (t < 1.5) {
-    if (telemetry.obstacle_type == "Cukur") {
-      nextState.suspension_stiffness = 20;
-      nextState.suspension_mode = "Yumusak";
-    } else if (telemetry.obstacle_type == "Tumsek") {
-      nextState.suspension_stiffness = 80;
-      nextState.suspension_mode = "Sert";
-    } else {
-      nextState.suspension_stiffness = 50;
-      nextState.suspension_mode = "Normal";
+    double v_ms = telemetry.speed_kmh / 3.6;
+    double t = 999.0;
+    if (v_ms > 0.5 && telemetry.obstacle_type != "Yok") {
+        t = telemetry.obstacle_distance / v_ms;
     }
-  } else {
-    nextState.suspension_stiffness = 50;
-    nextState.suspension_mode = "Normal";
-  }
 
-  cmd.target_suspension_stiffness = nextState.suspension_stiffness;
+    if (t < 1.5) {
+        if (telemetry.obstacle_type == "Cukur") {
+            nextState.suspension_stiffness = 20;
+            nextState.suspension_mode = "Yumusak";
+        } else if (telemetry.obstacle_type == "Tumsek") {
+            nextState.suspension_stiffness = 80;
+            nextState.suspension_mode = "Sert";
+        } else {
+            nextState.suspension_stiffness = 50;
+            nextState.suspension_mode = "Normal";
+        }
+    } else {
+        nextState.suspension_stiffness = 50;
+        nextState.suspension_mode = "Normal";
+    }
+
+    cmd.target_suspension_stiffness = nextState.suspension_stiffness;
 }
 
 void AdasController::processTSR(const TelemetryData &telemetry,
                                 AdasDecisionState &nextState) {
-  // Hız sınırı %10 aşıldığında uyarı bayrağını kaldır
-  double limit_esigi = telemetry.speed_limit * 1.10;
-  if (telemetry.speed_kmh > limit_esigi) {
-    nextState.speed_warning = true;
-    nextState.speed_overshoot = telemetry.speed_kmh - telemetry.speed_limit;
-  } else {
-    nextState.speed_warning = false;
-    nextState.speed_overshoot = 0.0;
-  }
+    double limit_esigi = telemetry.speed_limit * 1.10;
+    if (telemetry.speed_kmh > limit_esigi) {
+        nextState.speed_warning = true;
+        nextState.speed_overshoot = telemetry.speed_kmh - telemetry.speed_limit;
+    } else {
+        nextState.speed_warning = false;
+        nextState.speed_overshoot = 0.0;
+    }
 }
 
 void AdasController::processLDW(const TelemetryData &telemetry,
                                 AdasDecisionState &nextState) {
-  if (telemetry.lane_offset < -0.5) {
-    if (telemetry.left_signal) {
-      nextState.ldw_warning = false;
-      nextState.ldw_suppressed = true;
-      nextState.ldw_status_text = "Bilincli Serit Degisimi";
-    } else {
-      nextState.ldw_warning = true;
-      nextState.ldw_suppressed = false;
-      nextState.ldw_status_text = "Serit Ihlali";
+    // Yeni şeride sinyalli geçiş yapıldıktan sonra araç şerit merkezine oturana kadar uyarıyı bastır
+    if (telemetry.signaled_lane_change_active) {
+        nextState.ldw_warning = false;
+        nextState.ldw_suppressed = true;
+        nextState.ldw_status_text = "Bilincli Serit Degisimi";
+        return;
     }
-  } else if (telemetry.lane_offset > 0.5) {
-    if (telemetry.right_signal) {
-      nextState.ldw_warning = false;
-      nextState.ldw_suppressed = true;
-      nextState.ldw_status_text = "Bilincli Serit Degisimi";
+
+    if (telemetry.lane_offset < -0.5) {
+        // Sola kayma veya sağ şeride sinyalli girişin ikinci yarısı (-1.8m -> 0m)
+        bool intentional = telemetry.left_signal || (telemetry.right_signal && !telemetry.steer_left);
+        if (intentional) {
+            nextState.ldw_warning = false;
+            nextState.ldw_suppressed = true;
+            nextState.ldw_status_text = "Bilincli Serit Degisimi";
+        } else {
+            nextState.ldw_warning = true;
+            nextState.ldw_suppressed = false;
+            nextState.ldw_status_text = "Serit Ihlali";
+        }
+    } else if (telemetry.lane_offset > 0.5) {
+        // Sağa kayma veya sol şeride sinyalli girişin ikinci yarısı (+1.8m -> 0m)
+        bool intentional = telemetry.right_signal || (telemetry.left_signal && !telemetry.steer_right);
+        if (intentional) {
+            nextState.ldw_warning = false;
+            nextState.ldw_suppressed = true;
+            nextState.ldw_status_text = "Bilincli Serit Degisimi";
+        } else {
+            nextState.ldw_warning = true;
+            nextState.ldw_suppressed = false;
+            nextState.ldw_status_text = "Serit Ihlali";
+        }
     } else {
-      nextState.ldw_warning = true;
-      nextState.ldw_suppressed = false;
-      nextState.ldw_status_text = "Serit Ihlali";
+        nextState.ldw_warning = false;
+        nextState.ldw_suppressed = false;
+        nextState.ldw_status_text = "Serit Ortasinda";
     }
-  } else {
-    nextState.ldw_warning = false;
-    nextState.ldw_suppressed = false;
-    nextState.ldw_status_text = "Serit Ortasinda";
-  }
 }
 
 void AdasController::logStateTransitions(const AdasDecisionState &prevState,
                                          const AdasDecisionState &newState,
                                          const TelemetryData &telemetry) {
-  if (!prevState.aeb_active && newState.aeb_active) {
-    std::ostringstream oss;
-    oss << std::fixed << std::setprecision(1)
-        << "KRİTİK: AEB Acil Fren Devrede! Radar Mesafesi: "
-        << telemetry.radar_distance << "m";
-    Logger::getInstance().log("ADAS", oss.str());
-  }
-
-  if (!prevState.driver_override && newState.driver_override) {
-    Logger::getInstance().log(
-        "ADAS", "KRİTİK: Sürücü Gaz Komutu Ezildi (Manual Override)!");
-  }
-
-  if (prevState.acc_mode != newState.acc_mode) {
-    std::ostringstream oss;
-    oss << "ACC Modu: " << newState.acc_mode;
-    if (newState.acc_active) {
-      oss << " (Hedef Hız: " << static_cast<int>(newState.acc_target_speed)
-          << " km/s)";
+    if (!prevState.cut_in_warning && newState.cut_in_warning) {
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(1)
+            << "UYARI: " << newState.cut_in_direction
+            << " şeritten araç önümüze çıktı! Ön Araç Hızı: "
+            << newState.calculated_lead_speed_kmh << " km/s | Takip Süresi: "
+            << newState.following_time_seconds << " sn";
+        Logger::getInstance().log("ADAS", oss.str());
     }
-    Logger::getInstance().log("ADAS", oss.str());
-  }
 
-  if (prevState.suspension_stiffness != newState.suspension_stiffness) {
-    Logger::getInstance().log(
-        "ADAS", "Süspansiyon Sertliği Ayarlandı: %" +
-                    std::to_string(newState.suspension_stiffness) + " (" +
-                    newState.suspension_mode + ")");
-  }
+    if (prevState.following_status_level != newState.following_status_level &&
+        newState.following_status_level == "Kritik") {
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(2)
+            << "KRİTİK TAKİP MESAFESİ: Öndeki araca çok yaklaşıldı! ("
+            << newState.following_time_seconds << " sn / "
+            << std::setprecision(1) << telemetry.radar_distance << "m)";
+        Logger::getInstance().log("ADAS", oss.str());
+    }
 
-  if (!prevState.speed_warning && newState.speed_warning) {
-    std::ostringstream oss;
-    oss << std::fixed << std::setprecision(1) << "HIZ İHLALİ: Hız sınırı ("
-        << telemetry.speed_limit << " km/s) aşıldı! (+"
-        << newState.speed_overshoot << " km/s)";
-    Logger::getInstance().log("ADAS", oss.str());
-  }
+    if (!prevState.aeb_active && newState.aeb_active) {
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(1)
+            << "KRİTİK: AEB Acil Fren Devrede! Radar Mesafesi: "
+            << telemetry.radar_distance << "m";
+        Logger::getInstance().log("ADAS", oss.str());
+    }
 
-  if (!prevState.ldw_warning && newState.ldw_warning) {
-    Logger::getInstance().log("ADAS",
-                              "ŞERİT İHLALİ: Sinyalsiz şerit dışına çıkıldı!");
-  }
+    if (!prevState.driver_override && newState.driver_override) {
+        Logger::getInstance().log(
+            "ADAS", "KRİTİK: Sürücü Gaz Komutu Ezildi (Manual Override)!");
+    }
 
-  if (!prevState.ldw_suppressed && newState.ldw_suppressed) {
-    Logger::getInstance().log(
-        "ADAS", "LDW: Sinyal Algılandı - Bilinçli Şerit Değişimi.");
-  }
+    if (prevState.acc_mode != newState.acc_mode) {
+        std::ostringstream oss;
+        oss << "ACC Modu: " << newState.acc_mode;
+        if (newState.acc_active) {
+            oss << " (Hedef Hız: " << static_cast<int>(newState.acc_target_speed)
+                << " km/s)";
+        }
+        Logger::getInstance().log("ADAS", oss.str());
+    }
+
+    if (prevState.suspension_stiffness != newState.suspension_stiffness) {
+        Logger::getInstance().log(
+            "ADAS", "Süspansiyon Sertliği Ayarlandı: %" +
+                        std::to_string(newState.suspension_stiffness) + " (" +
+                        newState.suspension_mode + ")");
+    }
+
+    if (!prevState.speed_warning && newState.speed_warning) {
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(1) << "HIZ İHLALİ: Hız sınırı ("
+            << telemetry.speed_limit << " km/s) aşıldı! (+"
+            << newState.speed_overshoot << " km/s)";
+        Logger::getInstance().log("ADAS", oss.str());
+    }
+
+    if (!prevState.ldw_warning && newState.ldw_warning) {
+        Logger::getInstance().log("ADAS",
+                                  "ŞERİT İHLALİ: Sinyalsiz şerit dışına çıkıldı!");
+    }
+
+    if (!prevState.ldw_suppressed && newState.ldw_suppressed) {
+        Logger::getInstance().log(
+            "ADAS", "LDW: Sinyal Algılandı - Bilinçli Şerit Değişimi.");
+    }
 }
 
 AdasDecisionState AdasController::getDecisionState() {
-  std::lock_guard<std::mutex> lock(m_mutex);
-  return m_state;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_state;
 }
 
 ActuatorCommand AdasController::getLastActuatorCommand() {
-  std::lock_guard<std::mutex> lock(m_mutex);
-  return m_lastCommand;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_lastCommand;
 }

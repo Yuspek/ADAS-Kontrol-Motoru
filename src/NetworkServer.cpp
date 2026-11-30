@@ -50,6 +50,8 @@ void NetworkServer::setupRoutes() {
         webDir = "./web";
     } else if (std::filesystem::exists("../web/index.html")) {
         webDir = "../web";
+    } else if (std::filesystem::exists("./ADAS-Kontrol-Motoru/web/index.html")) {
+        webDir = "./ADAS-Kontrol-Motoru/web";
     } else if (std::filesystem::exists("../../web/index.html")) {
         webDir = "../../web";
     }
@@ -77,11 +79,21 @@ void NetworkServer::setupRoutes() {
             {"lead_car_speed_kmh", data.lead_car_speed_kmh},
             {"speed_limit", data.speed_limit},
             {"radar_distance", data.radar_distance},
+            {"lane_count", data.lane_count},
+            {"ego_lane", data.ego_lane},
+            {"lane_offset", data.lane_offset},
+            {"ego_lateral_pos", data.ego_lateral_pos},
+            {"signaled_lane_change_active", data.signaled_lane_change_active},
+            {"lead_lateral_pos", data.lead_lateral_pos},
+            {"lead_in_ego_lane", data.lead_in_ego_lane},
+            {"cut_in_active", data.cut_in_active},
+            {"cut_in_direction", data.cut_in_direction},
             {"obstacle_type", data.obstacle_type},
             {"obstacle_distance", data.obstacle_distance},
-            {"lane_offset", data.lane_offset},
             {"is_gas_pressed", data.is_gas_pressed},
             {"is_brake_pressed", data.is_brake_pressed},
+            {"steer_left", data.steer_left},
+            {"steer_right", data.steer_right},
             {"left_signal", data.left_signal},
             {"right_signal", data.right_signal},
             {"acc_enabled", data.acc_enabled},
@@ -92,6 +104,12 @@ void NetworkServer::setupRoutes() {
             {"aeb_active", decision.aeb_active},
             {"driver_override", decision.driver_override},
             {"ttc_seconds", decision.ttc_seconds},
+            {"lead_target_locked", decision.lead_target_locked},
+            {"calculated_lead_speed_kmh", decision.calculated_lead_speed_kmh},
+            {"following_time_seconds", decision.following_time_seconds},
+            {"following_status_level", decision.following_status_level},
+            {"cut_in_warning", decision.cut_in_warning},
+            {"cut_in_direction", decision.cut_in_direction},
             {"acc_active", decision.acc_active},
             {"acc_mode", decision.acc_mode},
             {"acc_target_speed", decision.acc_target_speed},
@@ -131,6 +149,8 @@ void NetworkServer::setupRoutes() {
             {"lane_offset", data.lane_offset},
             {"is_gas_pressed", data.is_gas_pressed},
             {"is_brake_pressed", data.is_brake_pressed},
+            {"steer_left", data.steer_left},
+            {"steer_right", data.steer_right},
             {"left_signal", data.left_signal},
             {"right_signal", data.right_signal},
             {"aeb_active", decision.aeb_active},
@@ -179,7 +199,27 @@ void NetworkServer::setupRoutes() {
                 m_simulator.setBrakePressed(requestJson["brake"].get<bool>());
             }
 
-            // 3. Sol sinyal komutu
+            // 3. Sola yönlendirme (A / Sol Ok tuşu) komutu
+            if (requestJson.contains("steer_left")) {
+                if (!requestJson["steer_left"].is_boolean()) {
+                    res.status = 400;
+                    res.set_content("Gecersiz steer_left komutu.", "text/plain");
+                    return;
+                }
+                m_simulator.setSteerLeft(requestJson["steer_left"].get<bool>());
+            }
+
+            // 4. Sağa yönlendirme (D / Sağ Ok tuşu) komutu
+            if (requestJson.contains("steer_right")) {
+                if (!requestJson["steer_right"].is_boolean()) {
+                    res.status = 400;
+                    res.set_content("Gecersiz steer_right komutu.", "text/plain");
+                    return;
+                }
+                m_simulator.setSteerRight(requestJson["steer_right"].get<bool>());
+            }
+
+            // 5. Sol sinyal (Q tuşu) komutu — yalnızca sinyal okunu tetikler
             if (requestJson.contains("left_signal")) {
                 if (!requestJson["left_signal"].is_boolean()) {
                     res.status = 400;
@@ -243,7 +283,26 @@ void NetworkServer::setupRoutes() {
                 m_simulator.setAccSetSpeed(requestJson["acc_set_speed"].get<double>());
             }
 
-            // 9. Simülasyonu başlangıç durumuna sıfırlama komutu
+            // 9. Şerit Sayısı (3 veya 5 Tekli Şerit) komutu
+            if (requestJson.contains("lane_count")) {
+                if (!requestJson["lane_count"].is_number_integer()) {
+                    res.status = 400;
+                    res.set_content("Gecersiz lane_count komutu.", "text/plain");
+                    return;
+                }
+                m_simulator.setLaneCount(requestJson["lane_count"].get<int>());
+            }
+
+            // 10. Yan Şeritten Öne Araç Çıkma (Cut-in) Senaryo komutu
+            if (requestJson.contains("cut_in")) {
+                if (requestJson["cut_in"].is_string()) {
+                    m_simulator.triggerCutIn(requestJson["cut_in"].get<std::string>());
+                } else if (requestJson["cut_in"].is_boolean() && requestJson["cut_in"].get<bool>()) {
+                    m_simulator.triggerCutIn("Rastgele");
+                }
+            }
+
+            // 11. Simülasyonu başlangıç durumuna sıfırlama komutu
             if (requestJson.contains("reset")) {
                 if (requestJson["reset"].is_boolean() && requestJson["reset"].get<bool>()) {
                     m_simulator.resetState();

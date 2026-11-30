@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ADAS v2.0 — Dijital Kokpit</title>
+  <title>ADAS v2.0 — Dijital Kokpit &amp; Sürüş Destek Simülasyonu</title>
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
@@ -15,19 +15,21 @@
         <span class="conn-dot" id="connDot"></span>
         <span id="connText">BAĞLANIYOR...</span>
         <span class="sep">|</span>
+        <span>ŞERİT DÜZENİ: <strong id="laneInfoText">3 Şerit (Orta)</strong></span>
+        <span class="sep">|</span>
         <span>SÜSPANSİYON: <strong id="suspText">%50 Normal</strong></span>
       </div>
       <div class="signal-arrow" id="sigRight">▶</div>
     </header>
 
-    <!-- ANA DİJİTAL KADRAN (ESKİZ YERLEŞİMİ) -->
+    <!-- ANA DİJİTAL KADRAN -->
     <main class="cluster-grid">
       <!-- EN SOL: YAKIT BARI -->
       <section class="side-bar-panel">
         <div class="bar-label">YAKIT</div>
         <div class="bar-icon">⛽</div>
         <div class="segmented-bar" id="fuelBar"></div>
-        <div class="bar-value" id="fuelVal">85%</div>
+        <div class="bar-value" id="fuelVal">88%</div>
       </section>
 
       <!-- SOL: HIZ KADRANI -->
@@ -61,25 +63,43 @@
         </div>
       </section>
 
-      <!-- ORTA: AKSİYON KAMERASI + UYARI PANELİ -->
+      <!-- ORTA: ADAS SİMÜLASYON EKRANI + TAKİP MESAFESİ & UYARI PANELİ -->
       <section class="center-panel">
         <div class="camera-box" id="cameraBox">
-          <div class="box-header amber">AKSİYON KAMERASI</div>
-          <canvas id="actionCam" width="460" height="220"></canvas>
+          <div class="box-header sim-header">
+            <span class="sim-mode-tag">◈ HOLOGRAM SENSÖR FÜZYONU</span>
+            <span class="sim-title">AKSİYON KAMERASI</span>
+            <span class="sim-lane-badge" id="simLaneBadge">3 ŞERİT</span>
+          </div>
+
+          <canvas id="actionCam"></canvas>
+
+          <!-- Alt Simülasyon Telemetri Barı (Ön Araç Hızı & Renkli Takip Mesafesi Saniyesi) -->
           <div class="cam-overlay-info">
-            <span id="radarBadge">RADAR: 55.0 m</span>
-            <span id="ttcBadge">TTC: --</span>
+            <div class="cam-metric">
+              <span class="metric-label">RADAR:</span>
+              <strong id="radarBadge">48.0 m</strong>
+            </div>
+            <div class="cam-metric">
+              <span class="metric-label">ÖN ARAÇ HIZI:</span>
+              <strong id="leadSpeedBadge">52 km/s</strong>
+            </div>
+            <div class="cam-metric following-metric">
+              <span class="metric-label">TAKİP SÜRESİ:</span>
+              <strong id="followingTimeBadge" class="follow-green">2.6 sn</strong>
+            </div>
           </div>
         </div>
 
         <div class="alert-box" id="alertBox">
-          <div class="box-header cyan">UYARI</div>
-          <div class="alert-message" id="alertMessage">SİSTEM NORMAL — GÜVENLİ SÜRÜŞ</div>
+          <div class="box-header cyan">DURUM &amp; UYARI MERKEZİ</div>
+          <div class="alert-message" id="alertMessage">TÜM DESTEK SİSTEMLERİ AKTİF — GÜVENLİ SÜRÜŞ</div>
           <div class="adas-pills">
             <span class="pill" id="pillAcc">ACC</span>
             <span class="pill" id="pillLdw">LDW</span>
             <span class="pill" id="pillAeb">AEB</span>
             <span class="pill" id="pillTsr">TSR</span>
+            <span class="pill" id="pillCutIn">CUT-IN</span>
           </div>
         </div>
       </section>
@@ -130,6 +150,9 @@
     <!-- ALT KONTROL VE TERMİNAL ŞERİDİ -->
     <footer class="bottom-deck">
       <div class="controls-bar">
+        <button id="btnCutInLeft" class="ctrl-btn green">↙ Soldan Araç Çıkar (1)</button>
+        <button id="btnCutInRight" class="ctrl-btn green">↘ Sağdan Araç Çıkar (2)</button>
+        <button id="btnLaneToggle" class="ctrl-btn cyan">Şerit Sayısı: 3 / 5 (L)</button>
         <button id="btnAcc" class="ctrl-btn cyan">ACC Aç/Kapat (C)</button>
         <button id="btnAccDown" class="ctrl-btn">ACC -5</button>
         <button id="btnAccUp" class="ctrl-btn">ACC +5</button>
@@ -141,8 +164,10 @@
       <div class="hints">
         <span><b>W / ↑</b> Gaz</span>
         <span><b>SPACE</b> Fren</span>
-        <span><b>A / Q</b> Sol Sinyal</span>
-        <span><b>D / E</b> Sağ Sinyal</span>
+        <span><b>A / D</b> Sol / Sağ Yön</span>
+        <span><b>Q / E</b> Sol / Sağ Sinyal</span>
+        <span><b>1 / 2</b> Sol / Sağ Cut-In</span>
+        <span><b>L</b> 3-5 Şerit</span>
         <span><b>C</b> ACC</span>
         <span><b>+ / -</b> ACC Hız</span>
       </div>

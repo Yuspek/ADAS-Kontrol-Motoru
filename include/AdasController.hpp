@@ -23,6 +23,14 @@ struct AdasDecisionState {
     bool driver_override = false;       // Sürücü gaz komutu ezildi mi?
     double ttc_seconds = 999.0;         // Çarpışmaya kalan süre (Time-To-Collision)
 
+    // Öndeki Araç Hız Hesabı, Cut-in ve Saniye Cinsinden Takip Mesafesi Durumu
+    bool lead_target_locked = true;     // Önümüzde aynı şeritte/güzergahta araç kilitli mi?
+    double calculated_lead_speed_kmh = 0.0; // Radar menzil değişiminden hesaplanan ön araç hızı (km/s)
+    double following_time_seconds = 99.9;   // Kendi aracımızla öndeki araç arasındaki takip süresi (sn)
+    std::string following_status_level = "Guvenli"; // "Guvenli" (Yeşil), "Yaklasma" (Sarı), "Kritik" (Kırmızı), "Acik"
+    bool cut_in_warning = false;        // Yan şeritten önümüze araç çıkma (Cut-in) uyarısı
+    std::string cut_in_direction = "Yok";
+
     // ACC Durumları
     bool acc_active = false;            // ACC şu anda aracı yönetiyor mu?
     std::string acc_mode = "Kapali";    // "Kapali", "Hiz Sabitleme", "Mesafe Takibi", "AEB Mudahale", "Surucu Mudahalesi"
@@ -63,7 +71,11 @@ private:
     ActuatorCommand m_lastCommand;
     std::mutex m_mutex;
 
+    double m_prevRadarDistance = -1.0;
+    double m_lastDt = 0.05;
+
     // Alt karar algoritmaları (Saf / Pure fonksiyonlar)
+    void processFollowingAndCutIn(const TelemetryData& telemetry, AdasDecisionState& nextState);
     void processAEB(const TelemetryData& telemetry, AdasDecisionState& nextState, ActuatorCommand& cmd);
     void processACC(const TelemetryData& telemetry, AdasDecisionState& nextState, ActuatorCommand& cmd);
     void processSuspension(const TelemetryData& telemetry, AdasDecisionState& nextState, ActuatorCommand& cmd);
