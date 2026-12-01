@@ -3,14 +3,11 @@
 #include <algorithm>
 #include <cmath>
 
-/**
- * ============================================================================
- * GÖREVLİ EKİP ÜYESİ: 1. Simülasyon Geliştirici (Data Generator)
- * ============================================================================
- */
+// 1. Uye - Simulasyon Gelistirici (SensorSimulator)
+// Arac fizigi, serit takibi, on arac / cut-in ve yol olaylarini simule eder.
 
 namespace {
-constexpr double SERIT_GENISLIGI_M = 3.6; // Standart otoyol şerit genişliği (m)
+constexpr double SERIT_GENISLIGI_M = 3.6; // bir seridin genisligi (metre)
 }
 
 SensorSimulator::SensorSimulator()
@@ -21,12 +18,12 @@ SensorSimulator::SensorSimulator()
 void SensorSimulator::resetState() {
     std::lock_guard<std::mutex> lock(m_mutex);
 
-    // Çoklu şerit düzenini (varsayılan 3 tekli şerit, 5 opsiyonlu) koru veya başlat
+    // serit sayisi 3 veya 5 degilse varsayilan olarak 3 yap
     if (m_data.lane_count != 3 && m_data.lane_count != 5) {
         m_data.lane_count = 3;
     }
 
-    // Başlangıç telemetri değerleri (Merkez şeridin tam ortasında)
+    // baslangic hizi, tabela ve orta serit degerleri
     m_data.speed_kmh = 65.0;
     m_data.speed_limit = 70;
     m_data.radar_distance = 48.0;
@@ -35,7 +32,7 @@ void SensorSimulator::resetState() {
     m_data.ego_lateral_pos = 0.0;
     m_data.signaled_lane_change_active = false;
 
-    // Öndeki araç başlangıç durumu (Merkez şeritte güvenli mesafede)
+    // onumuzdeki aracin baslangic hizi ve konumu
     m_leadCarSpeed = 52.0;
     m_data.lead_car_speed_kmh = m_leadCarSpeed;
     m_leadTargetLane = 0;
@@ -47,7 +44,7 @@ void SensorSimulator::resetState() {
     m_data.obstacle_type = "Yok";
     m_data.obstacle_distance = 100.0;
 
-    // Sürücü kontrol durumları
+    // pedal, direksiyon ve sinyal durumlari
     m_data.is_gas_pressed = false;
     m_data.is_brake_pressed = false;
     m_data.steer_left = false;
@@ -55,14 +52,14 @@ void SensorSimulator::resetState() {
     m_data.left_signal = false;
     m_data.right_signal = false;
 
-    // ACC ve AEB durumlarının sıfırlanması
+    // ACC ve AEB durumlarini sifirla
     m_data.acc_enabled = false;
     m_data.acc_set_speed = 70.0;
     m_aebBrakeActive = false;
     m_accThrottleDemand = 0.0;
     m_accBrakeDemand = 0.0;
 
-    // Zamanlayıcıların sıfırlanması
+    // rastgele olay sayaclarini sifirla
     m_cutInBannerTimer = 0.0;
     m_autoCutInTimer = 0.0;
     m_nextCutInInterval = 14.0;
@@ -77,17 +74,22 @@ void SensorSimulator::resetState() {
 }
 
 void SensorSimulator::update(double dt_seconds) {
+    // dt hataliysa veya cok buyukse (ornegin program durakladiysa) fizigi bozmasin
+    if (!std::isfinite(dt_seconds) || dt_seconds <= 0.0) {
+        return;
+    }
+    dt_seconds = std::min(dt_seconds, 0.2);
+
     std::lock_guard<std::mutex> lock(m_mutex);
 
-    // ========================================================================
-    // 1. ARAÇ HIZ FİZİĞİ (Gaz, Sürücü Freni, AEB, ACC ve Yol Sürtünmesi)
-    // ========================================================================
-    const double GAZ_IVMESI = 15.0;       // Gaz ivmesi (km/s^2)
-    const double FREN_IVMESI = 36.0;      // Fren ivmesi (km/s^2)
-    const double AEB_IVMESI = 44.0;       // AEB tam acil fren ivmesi (km/s^2)
-    const double SURTUNME_IVMESI = 2.2;   // Doğal yavaşlama (km/s^2)
+    // 1. Arac hiz fizigi (ivmelenme, fren, ACC ve surtunme)
+    const double GAZ_IVMESI = 15.0;       // gaza basinca ivme (km/s^2)
+    const double FREN_IVMESI = 36.0;      // frene basinca yavaslama (km/s^2)
+    const double AEB_IVMESI = 44.0;       // acil frende maksimum yavaslama
+    const double SURTUNME_IVMESI = 2.2;   // gaz yokken dogal yavaslama
     const double MAKS_HIZ = 150.0;
 
+    // oncelik: AEB > surucu freni > gaz > ACC > serbest yavaslama
     if (m_aebBrakeActive) {
         m_data.speed_kmh -= AEB_IVMESI * dt_seconds;
     } else if (m_data.is_brake_pressed) {
@@ -104,52 +106,53 @@ void SensorSimulator::update(double dt_seconds) {
             m_data.speed_kmh += (GAZ_IVMESI * m_accThrottleDemand) * dt_seconds;
         }
     } else {
+        // hiz arttikca hava direnci de artsin
         double havaDirenci = (m_data.speed_kmh / 100.0) * 1.1;
         m_data.speed_kmh -= (SURTUNME_IVMESI + havaDirenci) * dt_seconds;
     }
 
     m_data.speed_kmh = std::clamp(m_data.speed_kmh, 0.0, MAKS_HIZ);
 
+    // km/s -> m/s donusumu ve bu adimda alinan mesafe
     double aracHizi_ms = m_data.speed_kmh / 3.6;
     double alinanYol_m = aracHizi_ms * dt_seconds;
 
-    // ========================================================================
-    // 2. ÇOKLU ŞERİT KONUMLANDIRMASI (3 / 5 Tekli Şerit, Merkez = 0)
-    // ========================================================================
+    // 2. Serit degistirme ve serit ici kayma hesabi
     const int maxLane = (m_data.lane_count - 1) / 2;
-    const double SERIT_DEGISTIRME_HIZI = 1.45; // A/D ile yanal yönlendirme hızı (m/s)
+    const double SERIT_DEGISTIRME_HIZI = 1.45; // A/D ile saga-sola kayma hizi (m/s)
     const double SERIT_TOPARLAMA_HIZI = m_data.signaled_lane_change_active ? 1.05 : 0.55;
 
     if (m_data.steer_left) {
         m_data.lane_offset -= SERIT_DEGISTIRME_HIZI * dt_seconds;
         m_targetLaneDrift = 0.0;
-        // Yan şeridin sınırını geçtiğinde yeni şeride otur
-        if (m_data.lane_offset <= -(SERIT_GENISLIGI_M * 0.5)) {
-            if (m_data.ego_lane > -maxLane) {
+        // serit cizgisini gecince sol seride gec, en soldaysa yoldan tasmasin
+        if (m_data.ego_lane > -maxLane) {
+            if (m_data.lane_offset <= -(SERIT_GENISLIGI_M * 0.5)) {
                 m_data.ego_lane -= 1;
                 m_data.lane_offset += SERIT_GENISLIGI_M;
                 m_data.signaled_lane_change_active = m_data.left_signal;
                 Logger::getInstance().log("SENSOR", "Sol seride gecildi (Serit: " + std::to_string(m_data.ego_lane) + ")");
-            } else {
-                m_data.lane_offset = -1.25;
             }
+        } else if (m_data.lane_offset < -1.25) {
+            m_data.lane_offset = -1.25;
         }
     } else if (m_data.steer_right) {
         m_data.lane_offset += SERIT_DEGISTIRME_HIZI * dt_seconds;
         m_targetLaneDrift = 0.0;
-        if (m_data.lane_offset >= (SERIT_GENISLIGI_M * 0.5)) {
-            if (m_data.ego_lane < maxLane) {
+        // serit cizgisini gecince sag seride gec, en sagdaysa yoldan tasmasin
+        if (m_data.ego_lane < maxLane) {
+            if (m_data.lane_offset >= (SERIT_GENISLIGI_M * 0.5)) {
                 m_data.ego_lane += 1;
                 m_data.lane_offset -= SERIT_GENISLIGI_M;
                 m_data.signaled_lane_change_active = m_data.right_signal;
                 Logger::getInstance().log("SENSOR", "Sag seride gecildi (Serit: " + std::to_string(m_data.ego_lane) + ")");
-            } else {
-                m_data.lane_offset = 1.25;
             }
+        } else if (m_data.lane_offset > 1.25) {
+            m_data.lane_offset = 1.25;
         }
     } else {
-        // Sinyaller kapalıyken araç varsayılan olarak kendi şeridinin tam ortasında (0.0) ilerler;
-        // LDW testi için yalnızca uzun aralıklarla kısa süreli hafif sapma simüle edilir.
+        // direksiyona basilmiyorken araci ortaya toparla;
+        // arada sirada LDW'yi test etmek icin hafif saga/sola kayma uret
         if (m_data.speed_kmh > 20.0) {
             m_laneDriftTimer += dt_seconds;
             if (m_laneDriftTimer >= 24.0) {
@@ -176,16 +179,15 @@ void SensorSimulator::update(double dt_seconds) {
     }
 
     m_data.lane_offset = std::clamp(m_data.lane_offset, -1.75, 1.75);
+    // sinyalli serit degisiminde arac ortaya oturunca bayragi kapat
     if (m_data.signaled_lane_change_active && std::abs(m_data.lane_offset) <= 0.45) {
         m_data.signaled_lane_change_active = false;
     }
     m_data.ego_lateral_pos = static_cast<double>(m_data.ego_lane) + (m_data.lane_offset / SERIT_GENISLIGI_M);
 
-    // ========================================================================
-    // 3. ÖNDEKİ ARAÇ FİZİĞİ VE YAN ŞERİTTEN ÖNE ÇIKMA (CUT-IN) SENARYOLARI
-    // ========================================================================
-    // Cut-in yanal geçiş animasyonu (yan şeritten hedef şeride yumuşak kayma)
-    const double CUT_IN_YANAL_HIZ = 0.72; // şerit/sn (~1.4 saniyede şeride girer)
+    // 3. Ondeki arac takibi ve cut-in (yan seritten one cikma) senaryosu
+    // yan seritten gelen araci hedef seride yavasca kaydir
+    const double CUT_IN_YANAL_HIZ = 0.72; // serit/sn
     double lateralDiff = static_cast<double>(m_leadTargetLane) - m_data.lead_lateral_pos;
     if (std::abs(lateralDiff) <= CUT_IN_YANAL_HIZ * dt_seconds) {
         m_data.lead_lateral_pos = static_cast<double>(m_leadTargetLane);
@@ -202,24 +204,27 @@ void SensorSimulator::update(double dt_seconds) {
         }
     }
 
-    // Öndeki araç bizim şerit koridorumuzda mı?
+    // ondeki arac bizim serit hizamizda mi kontrol et
     m_data.lead_in_ego_lane = (std::abs(m_data.lead_lateral_pos - m_data.ego_lateral_pos) < 0.68);
     m_data.lead_car_speed_kmh = m_leadCarSpeed;
 
+    // iki arac arasindaki hiz farkina gore radar mesafesini guncelle
     double ondekiAracHizi_ms = m_leadCarSpeed / 3.6;
     double hizFarki_ms = aracHizi_ms - ondekiAracHizi_ms;
     m_data.radar_distance -= hizFarki_ms * dt_seconds;
 
-    // Aynı şeritteysek tampon tampona minimum temas sınırını koru (iç içe geçmeyi önle)
-    if (m_data.lead_in_ego_lane && m_data.radar_distance < 3.5) {
+    // ayni seritteysek araca carpip icinden gecmemek icin en az 3.5 m mesafe birak
+    if (m_data.lead_in_ego_lane && m_data.radar_distance >= 0.0 && m_data.radar_distance < 3.5) {
         m_data.radar_distance = 3.5;
         if (m_data.speed_kmh > m_leadCarSpeed) {
             m_data.speed_kmh = m_leadCarSpeed;
         }
     }
 
-    // Yan şeritten sollama tamamlandıysa veya öndeki araç çok uzaklaştıysa yeni trafik / Cut-in senaryosu
-    if ((!m_data.lead_in_ego_lane && m_data.radar_distance < -6.0) || m_data.radar_distance > 96.0) {
+    // sollayip gectiysek veya ondeki arac cok uzaklastiysa ileriye yeni arac olustur
+    if ((!m_data.lead_in_ego_lane && m_data.radar_distance < -6.0) ||
+        (m_data.lead_in_ego_lane && m_data.radar_distance < 0.0) ||
+        m_data.radar_distance > 96.0) {
         std::uniform_real_distribution<double> yeniMesafe(52.0, 78.0);
         std::uniform_real_distribution<double> yeniOndekiHiz(38.0, 58.0);
         m_data.radar_distance = yeniMesafe(m_rng);
@@ -228,10 +233,12 @@ void SensorSimulator::update(double dt_seconds) {
         m_leadTargetLane = m_data.ego_lane;
         m_data.lead_lateral_pos = static_cast<double>(m_leadTargetLane);
         m_data.lead_in_ego_lane = true;
+        m_data.cut_in_active = false;
+        m_data.cut_in_direction = "Yok";
+        m_cutInBannerTimer = 0.0;
     }
 
-    // Otomatik periyodik Cut-in (Öne Araç Çıkma) senaryosu:
-    // Yol nispeten açıkken yan şeritten bir araç önümüze kırar
+    // yol musaitken belli araliklarla yan seritten bir araci onumuze kir
     if (m_data.speed_kmh > 25.0 && m_data.radar_distance > 44.0 && !m_data.cut_in_active) {
         m_autoCutInTimer += dt_seconds;
         if (m_autoCutInTimer >= m_nextCutInInterval) {
@@ -239,7 +246,7 @@ void SensorSimulator::update(double dt_seconds) {
             std::uniform_real_distribution<double> nextInterval(16.0, 24.0);
             m_nextCutInInterval = nextInterval(m_rng);
 
-            // Yan şerit seçimi
+            // musait olan sol veya sag seritten baslat
             int startLane = m_data.ego_lane;
             std::uniform_int_distribution<int> sideCoin(0, 1);
             if (sideCoin(m_rng) == 0 && m_data.ego_lane > -maxLane) {
@@ -256,7 +263,7 @@ void SensorSimulator::update(double dt_seconds) {
             m_data.cut_in_active = true;
             m_cutInBannerTimer = 4.2;
 
-            // Takip mesafesini sarı/kırmızı geçişini gösterecek gerçekçi bir mesafede başlat
+            // uyari verecek kadar yakin ama direkt carpmayacak bir mesafeye koy
             double cutInDist = std::clamp(aracHizi_ms * 1.48, 17.0, 32.0);
             m_data.radar_distance = cutInDist;
             m_leadCarSpeed = std::max(24.0, m_data.speed_kmh - 17.0);
@@ -268,16 +275,16 @@ void SensorSimulator::update(double dt_seconds) {
         }
     }
 
-    // ========================================================================
-    // 4. YOL ANOMALİLERİ (ÇUKUR / TÜMSEK) ÜRETİMİ VE MESAFE TAKİBİ
-    // ========================================================================
+    // 4. Yol engelleri (cukur ve tumsek)
     if (m_data.obstacle_type != "Yok") {
+        // arac ilerledikce engele olan mesafeyi dusur
         m_data.obstacle_distance -= alinanYol_m;
         if (m_data.obstacle_distance <= 0.0) {
             m_data.obstacle_type = "Yok";
             m_data.obstacle_distance = 100.0;
         }
     } else if (m_data.speed_kmh > 10.0) {
+        // engel yoksa suresi dolunca rastgele cukur veya tumsek uret
         m_obstacleTimer += dt_seconds;
         if (m_obstacleTimer >= m_nextObstacleInterval) {
             m_obstacleTimer = 0.0;
@@ -294,9 +301,7 @@ void SensorSimulator::update(double dt_seconds) {
         }
     }
 
-    // ========================================================================
-    // 5. RASTGELE HIZ SINIRI TABELASI (TSR: 50, 70, 90 km/s) ÜRETİMİ
-    // ========================================================================
+    // 5. Rastgele hiz siniri tabelasi (50, 70, 90 km/s)
     if (m_data.speed_kmh > 5.0) {
         m_speedLimitTimer += dt_seconds;
         if (m_speedLimitTimer >= m_nextSpeedLimitInterval) {
@@ -317,9 +322,7 @@ void SensorSimulator::update(double dt_seconds) {
     }
 }
 
-// ============================================================================
-// GETTER VE SETTER (KONTROL) FONKSİYONLARI
-// ============================================================================
+// --- Kontrol ve veri erisim fonksiyonlari ---
 
 TelemetryData SensorSimulator::getData() {
     std::lock_guard<std::mutex> lock(m_mutex);
@@ -332,8 +335,12 @@ void SensorSimulator::applyActuatorCommand(const ActuatorCommand& command) {
     if (command.throttle_override) {
         m_data.is_gas_pressed = false;
     }
-    m_accThrottleDemand = command.acc_throttle_demand;
-    m_accBrakeDemand = command.acc_brake_demand;
+    m_accThrottleDemand = std::isfinite(command.acc_throttle_demand)
+                              ? std::clamp(command.acc_throttle_demand, 0.0, 1.0)
+                              : 0.0;
+    m_accBrakeDemand = std::isfinite(command.acc_brake_demand)
+                           ? std::clamp(command.acc_brake_demand, 0.0, 1.0)
+                           : 0.0;
 }
 
 void SensorSimulator::setGasPressed(bool pressed) {
@@ -348,6 +355,7 @@ void SensorSimulator::setBrakePressed(bool pressed) {
     std::lock_guard<std::mutex> lock(m_mutex);
     m_data.is_brake_pressed = pressed;
     if (pressed) {
+        // frene basilirsa guvenlik icin ACC kapatilir
         m_data.acc_enabled = false;
         m_accThrottleDemand = 0.0;
         m_accBrakeDemand = 0.0;
@@ -365,6 +373,9 @@ void SensorSimulator::setAccEnabled(bool enabled) {
 }
 
 void SensorSimulator::setAccSetSpeed(double speed) {
+    if (!std::isfinite(speed)) {
+        return;
+    }
     std::lock_guard<std::mutex> lock(m_mutex);
     speed = std::clamp(speed, 30.0, 130.0);
     m_data.acc_set_speed = speed;
@@ -404,27 +415,41 @@ void SensorSimulator::setRightSignal(bool active) {
 }
 
 void SensorSimulator::spawnObstacle(const std::string& type, double distance) {
+    // sadece gecerli engel tiplerini kabul et
+    if (type != "Cukur" && type != "Tumsek") {
+        Logger::getInstance().log("SENSOR", "Gecersiz engel tipi yoksayildi: " + type);
+        return;
+    }
+    double validDistance = std::isfinite(distance) ? std::clamp(distance, 5.0, 200.0) : 40.0;
+
     std::lock_guard<std::mutex> lock(m_mutex);
     m_data.obstacle_type = type;
-    m_data.obstacle_distance = distance;
+    m_data.obstacle_distance = validDistance;
     m_obstacleTimer = 0.0;
 
     Logger::getInstance().log("SENSOR", "Manuel Engel Olusturuldu: " + type +
-        " (" + std::to_string(static_cast<int>(distance)) + "m)");
+        " (" + std::to_string(static_cast<int>(validDistance)) + "m)");
 }
 
 void SensorSimulator::setSpeedLimit(int limit) {
+    // 0 veya negatif deger gelirse yoksay
+    if (limit <= 0) {
+        Logger::getInstance().log("SENSOR", "Gecersiz hiz siniri yoksayildi: " + std::to_string(limit));
+        return;
+    }
+    int validLimit = std::clamp(limit, 20, 150);
+
     std::lock_guard<std::mutex> lock(m_mutex);
-    m_data.speed_limit = limit;
+    m_data.speed_limit = validLimit;
     m_speedLimitTimer = 0.0;
 
     Logger::getInstance().log("SENSOR", "Hiz Siniri Manuel Degistirildi: " +
-        std::to_string(limit) + " km/s");
+        std::to_string(validLimit) + " km/s");
 }
 
 void SensorSimulator::setLaneCount(int count) {
     std::lock_guard<std::mutex> lock(m_mutex);
-    // Tekli şerit kuralı: 3 veya 5 şerit
+    // yalnizca 3 veya 5 serit desteklenir
     int validCount = (count == 5) ? 5 : 3;
     m_data.lane_count = validCount;
     int maxLane = (validCount - 1) / 2;
@@ -456,7 +481,7 @@ void SensorSimulator::triggerCutIn(const std::string& direction) {
         }
     }
 
-    // Araç hızımız çok düşükse senaryonun net görülmesi için makul bir seyir hızına destek ver
+    // arac cok yavassa senaryo rahat gorulsun diye hizi 55'e cikar
     if (m_data.speed_kmh < 25.0) {
         m_data.speed_kmh = 55.0;
     }
